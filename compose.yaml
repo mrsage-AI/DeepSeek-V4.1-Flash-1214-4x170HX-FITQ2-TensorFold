@@ -1,7 +1,7 @@
 name: fitq-long-sessions
 services:
   deepseek:
-    image: fitq-dsv41:sm80-5d2eaadd9a98
+    image: fitq-dsv41:sm80-d8771610a8d1
     build:
       context: .
       dockerfile: docker/Dockerfile
@@ -25,7 +25,8 @@ services:
     environment:
       API_KEY: ${API_KEY:?Export API_KEY before starting the server}
       FITQ_PROFILE: long-sessions
-      TF_DSV41_MHC_UNTILED: "${TF_DSV41_MHC_UNTILED:-1}"
+      TF_DSV41_MHC_A2: "${TF_DSV41_MHC_A2:-1}"
+      TF_DSV41_MHC_UNTILED: "${TF_DSV41_MHC_UNTILED:-0}"
       TF_DSV41_SESSION_DISK: /run/fitq-kv
       TF_DSV41_SESSION_DISK_GIB: "8"
       TF_DSV41_SESSION_DISK_MIN: "4096"
@@ -42,4 +43,4 @@ services:
 volumes:
   model-state:
     external: true
-    name: fitq-serve-untiled
+    name: fitq-serve-a2

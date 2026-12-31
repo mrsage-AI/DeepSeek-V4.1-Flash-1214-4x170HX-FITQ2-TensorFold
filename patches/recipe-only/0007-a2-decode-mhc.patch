@@ -1,0 +1,351 @@
+From c076b42b8d8da3172fdb1bd76d2cd9a5019e313e Mon Sep 17 00:00:00 2001
+From: mrsage-AI <mrsage-AI@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 00:21:19 +0300
+Subject: [PATCH] Use the existing two-phase TP4 mailbox for SM80 decode
+
+Opt in with TF_DSV41_MHC_A2=1 on every rank. Keep the A2 flags and ordinary slots separate from the packed low-latency payloads, preserving rank order and deferred mHC. Exercise both bindings and compare all outputs with the existing CUDA oracle in one or four processes.
+---
+ docs/environment-names.md                     |  1 +
+ docs/environment.md                           |  1 +
+ zig/src/fabric/tp/gpu_decode_mhc.cu           | 48 ++++++++++++++-----
+ zig/src/fabric/tp/hybrid.zig                  |  8 ++--
+ zig/src/fabric/tp/mailbox_w4.zig              | 35 ++++++++++++++
+ zig/src/families/deepseek_v41/branches.zig    |  2 +
+ .../deepseek_v41/env_validate_test.zig        |  4 +-
+ .../families/deepseek_v41/forward_glue.zig    | 20 ++++----
+ zig/src/families/deepseek_v41/run.zig         |  3 +-
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ zig/src/platform/environment_dsv41_valid.zig  |  2 +
+ 11 files changed, 97 insertions(+), 28 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 5186ba8..b197bce 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -523,6 +523,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_MHC_DEFER` | tool, test | other |
+ | `TF_DSV41_MHC_DEFER_AT` | tool, test | other |
+ | `TF_DSV41_MHC_DEFER_AT_ROWS` | tool, test | other |
++| `TF_DSV41_MHC_A2` | tool, test | other |
+ | `TF_DSV41_MHC_PFDEC` | tool, test | other |
+ | `TF_DSV41_MHC_SITE_ROWS` | tool, test | other |
+ | `TF_DSV41_MHC_TAIL` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 308a861..aa8b4f0 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -801,6 +801,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ATTN_SPLIT` | a whole count 0..18446744073709551615 (default 0) |
+ | `TF_DSV41_ATTN_ROPE` | 0 or 1 |
+ | `TF_DSV41_MHC_TAIL` | 0 or 1 |
++| `TF_DSV41_MHC_A2` | 0 or 1 (default 0). Select the ordinary two-phase mailbox for eligible TP4 FITQ2 sm_80 decode at 4–16 rows. Enable on all ranks and leave TF_DSV41_MHC_UNTILED off. |
+ | `TF_DSV41_MHC_UNTILED` | 0 or 1 (default 0). Enable on all ranks for untiled TP4 FITQ2 sm_80 reductions followed by separate mHC on 4–16 rows. |
+ | `TF_DSV41_MOE_BF16` | 0 or 1 |
+ | `TF_DSV41_PRUNE_KIT` | 0 or 1 |
+diff --git a/zig/src/fabric/tp/gpu_decode_mhc.cu b/zig/src/fabric/tp/gpu_decode_mhc.cu
+index c7406b1..17b9484 100644
+--- a/zig/src/fabric/tp/gpu_decode_mhc.cu
++++ b/zig/src/fabric/tp/gpu_decode_mhc.cu
+@@ -25,7 +25,7 @@ struct Rank {
+     Args a = {};
+     cudaStream_t stream;
+     cudaEvent_t start, stop;
+-    cudaGraphExec_t graph[4];
++    cudaGraphExec_t graph[6];
+ };
+ Rank dev[ranks];
+ 
+@@ -204,7 +204,9 @@ void init() {
+         m.timeout_ns = 10000000000ull;
+         m.slot_bytes = slot;
+         for (int p = 0; p < ranks; ++p) if (p != r) {
+-            auto *buf = alloc<uint8_t>(2 * slot);
++            // The first two planes are clear-on-read. Reserve two ordinary A2
++            // planes and one 4 KiB page of release flags in the same IPC allocation.
++            auto *buf = alloc<uint8_t>(4 * slot + 4096);
+             m.in_slots[p] = buf;
+             if (ipc) CHECK(cudaIpcGetMemHandle(&ipc->slots[r][p], buf));
+             else dev[p].m.out_slots[r] = buf;
+@@ -235,7 +237,19 @@ void init() {
+ void issue(Rank &d, int arm) {
+     auto &a = d.a;
+     const int nt = a.R > 8 ? 256 : NT;
+-    if (arm == 1 && a.R > 1) tp_mailbox_w4_tiles<<<NB, nt, 0, d.stream>>>(d.m);
++    if (arm == 5) {
++        auto raw = d.m;
++        raw.mode = kSumBf16;
++        for (int p = 0; p < ranks; ++p) if (p != raw.rank) {
++            raw.in_slots[p] += 2 * slot;
++            raw.out_slots[p] += 2 * slot;
++            raw.in_flags[p] = reinterpret_cast<const uint32_t*>(raw.in_slots[p] + 2 * slot);
++            raw.out_flags[p] = reinterpret_cast<uint32_t*>(raw.out_slots[p] + 2 * slot);
++        }
++        tp_mailbox_w4_a2<<<1, 512, 0, d.stream>>>(raw);
++        boundary_kernel<true, 2, true, false, false><<<NB, NT, 0, d.stream>>>(a);
++    }
++    else if (arm == 1 && a.R > 1) tp_mailbox_w4_tiles<<<NB, nt, 0, d.stream>>>(d.m);
+     else if (arm == 4) {
+         auto *weights = reinterpret_cast<const uint8_t*>(a.fn);
+         dsv41_mhc_exchange<<<NB + 32, nt, 0, d.stream>>>(d.m, a, weights, 24 * 4 * D * 2);
+@@ -262,7 +276,7 @@ void verify(int rows) {
+     std::vector<uint16_t> want(reference.begin(), reference.begin() + n);
+     std::vector<uint16_t> x, c, tap, out;
+     std::vector<float> part;
+-    for (int arm : {2, 1, 3, 4}) {
++    for (int arm : {2, 1, 3, 4, 5}) {
+         for (int r = first; r < end_rank; ++r) {
+             CHECK(cudaSetDevice(r));
+             auto &d = dev[r];
+@@ -286,7 +300,7 @@ void verify(int rows) {
+             auto &d = dev[r];
+             CHECK(cudaStreamSynchronize(d.stream));
+             REQUIRE(!read(d.m.state, 3)[2]);
+-            if (arm < 3) compare(want, read(reinterpret_cast<uint16_t*>(d.m.out), n));
++            if (arm < 3 || arm == 5) compare(want, read(reinterpret_cast<uint16_t*>(d.m.out), n));
+             if (arm == 1) continue;
+             if (arm == 2 && r == first) {
+                 x = read(d.a.xout, 4 * n); tap = read(d.a.tap, n);
+@@ -301,7 +315,7 @@ void verify(int rows) {
+ }
+ constexpr int chain = 80;
+ void capture(int arm) {
+-    for (int r = 0; r < ranks; ++r) {
++    for (int r = first; r < end_rank; ++r) {
+         CHECK(cudaSetDevice(r));
+         auto &d = dev[r];
+         cudaGraph_t g;
+@@ -314,14 +328,14 @@ void capture(int arm) {
+ }
+ float time_us(int arm, int iters) {
+     float worst = 0;
+-    for (int i = 0; i < iters; ++i) for (int r = 0; r < ranks; ++r) {
++    for (int i = 0; i < iters; ++i) for (int r = first; r < end_rank; ++r) {
+         CHECK(cudaSetDevice(r));
+         auto &d = dev[r];
+         if (!i) CHECK(cudaEventRecord(d.start, d.stream));
+         CHECK(cudaGraphLaunch(d.graph[arm], d.stream));
+         if (i == iters - 1) CHECK(cudaEventRecord(d.stop, d.stream));
+     }
+-    for (int r = 0; r < ranks; ++r) {
++    for (int r = first; r < end_rank; ++r) {
+         CHECK(cudaSetDevice(r));
+         auto &d = dev[r];
+         CHECK(cudaEventSynchronize(d.stop));
+@@ -336,22 +350,30 @@ float time_us(int arm, int iters) {
+ int main(int argc, char **argv) {
+     setbuf(stdout, nullptr);
+     const bool sanity = argc > 1 && !strcmp(argv[1], "check");
+-    REQUIRE(argc == 1 || (sanity && (argc == 2 || argc == 4)));
++    // "a2" compares the full boundaries. Optional RANK FILE uses one process per GPU.
++    const bool a2 = argc > 1 && !strcmp(argv[1], "a2");
++    REQUIRE(argc == 1 || ((sanity || a2) && (argc == 2 || argc == 4)));
++    const auto arms = a2 ? std::vector<int>{2, 3, 5} : std::vector<int>{0, 1, 2, 3};
+     if (argc == 4) local_rank(atoi(argv[2]), argv[3]);
+     init();
+     for (int rows = 1; rows <= MAXR; ++rows) {
+         if (sanity && rows != 1 && rows != 16) continue;
+         verify(rows);
+         if (sanity || (rows & (rows - 1))) continue;
+-        for (int arm = 0; arm < 4; ++arm) {
++        for (int arm : arms) {
+             capture(arm);
++            rendezvous();
+             printf("warm rows=%d arm=%d launches=8000 us=%.3f\n", rows, arm, time_us(arm, 100));
+         }
+-        for (int pair = 0; pair < 4; ++pair) for (int arm = 0; arm < 4; ++arm)
++        for (int pair = 0; pair < 4; ++pair) for (int i = 0; i < arms.size(); ++i) {
++            const int arm = arms[a2 && (pair & 1) ? arms.size() - 1 - i : i];
++            rendezvous();
+             printf("AB rows=%d pair=%d arm=%d us=%.4f\n", rows, pair, arm, time_us(arm, 25));
+-        for (int r = 0; r < ranks; ++r) {
++        }
++        rendezvous();
++        for (int r = first; r < end_rank; ++r) {
+             CHECK(cudaSetDevice(r));
+-            for (auto g : dev[r].graph) CHECK(cudaGraphExecDestroy(g));
++            for (int arm : arms) CHECK(cudaGraphExecDestroy(dev[r].graph[arm]));
+         }
+     }
+     rendezvous();
+diff --git a/zig/src/fabric/tp/hybrid.zig b/zig/src/fabric/tp/hybrid.zig
+index 589086e..c68345a 100644
+--- a/zig/src/fabric/tp/hybrid.zig
++++ b/zig/src/fabric/tp/hybrid.zig
+@@ -118,11 +118,11 @@ pub const Hybrid = struct {
+ 
+     pub const DecodeBinding = struct {
+         args: @import("mailbox_abi.zig").MailArgsN,
+-        untiled: @import("cuda").Function,
++        kernel: @import("cuda").Function,
+     };
+ 
+     /// Bind one device mailbox epoch. The caller chooses exactly one reduction kernel.
+-    pub fn decodeBinding(comm: collective.Collective, src: DevicePtr, n: usize) Error!?DecodeBinding {
++    pub fn decodeBinding(comm: collective.Collective, src: DevicePtr, n: usize, use_a2: bool) Error!?DecodeBinding {
+         const abi = @import("mailbox_abi.zig");
+         const w4 = @import("mailbox_w4.zig");
+         if (comm.vtable != &mailbox_vtable) return null;
+@@ -139,8 +139,8 @@ pub const Hybrid = struct {
+         a.nbytes = n;
+         a.timeout_ns = m.timeout_ns;
+         a.mode = @backingInt(abi.Mode.sum_bf16);
+-        try w4.bindDecode(&a, m.lay, m.places);
+-        return .{ .args = a, .untiled = m.w4.?.decode.? };
++        try w4.bindMhc(&a, m.lay, m.places, use_a2);
++        return .{ .args = a, .kernel = if (use_a2) m.w4.?.a2 else m.w4.?.decode.? };
+     }
+ 
+     fn self_(ptr: *anyopaque) *Hybrid {
+diff --git a/zig/src/fabric/tp/mailbox_w4.zig b/zig/src/fabric/tp/mailbox_w4.zig
+index 7c30992..e950009 100644
+--- a/zig/src/fabric/tp/mailbox_w4.zig
++++ b/zig/src/fabric/tp/mailbox_w4.zig
+@@ -245,6 +245,41 @@ fn compactThreads(n: usize) u32 {
+     return @intCast(32 * ((rows + 1) / 2));
+ }
+ 
++/// Start from tableArgs. A2 uses the ordinary inbox and release flags. Packed kernels
++/// have their own clear-on-read slots, which must never hold raw A2 payloads.
++pub fn bindMhc(a: *MailArgsN, l: abi.Layout, p: abi.Places, use_a2: bool) Error!void {
++    if (!use_a2) return bindDecode(a, l, p);
++    if (a.world != 4 or l.world != 4 or a.rank >= 4 or a.mode != @backingInt(Mode.sum_bf16)) return error.Unsupported;
++    if (!decodeFits(@intCast(a.nbytes)) or a.nbytes > l.slot_bytes or a.slot_bytes != l.slot_bytes) return error.Unsupported;
++}
++
++test "A2 mHC uses ordinary flags and slots for each rank and parity" {
++    const t = std.testing;
++    var l = try abi.Layout.init(4, 40960 * 1024);
++    l.ll_bytes = decodeSlot(l.slot_bytes);
++    const p = abi.Places.region(l, 4096);
++    for (0..4) |rank| for (4..17) |n| {
++        var a = abi.tableArgs(l, p, @intCast(rank));
++        a.mode = @backingInt(Mode.sum_bf16);
++        a.nbytes = n * decode_min;
++        const initial = a;
++        try bindMhc(&a, l, p, true);
++        try t.expectEqualDeep(initial, a);
++        var ll_args = initial;
++        try bindMhc(&ll_args, l, p, false);
++        try t.expectEqual(l.ll_bytes, ll_args.slot_bytes);
++        for (0..4) |peer| {
++            if (peer == rank) continue;
++            try t.expect(a.out_slots[peer] + 2 * a.slot_bytes <= ll_args.out_slots[peer]);
++            try t.expect(a.in_slots[peer] + 2 * a.slot_bytes <= ll_args.in_slots[peer]);
++            try t.expect(a.out_flags[peer] != 0 and a.in_flags[peer] != 0);
++        }
++        try t.expectError(error.Unsupported, bindMhc(&ll_args, l, p, true));
++        a.nbytes += 16;
++        try t.expectError(error.Unsupported, bindMhc(&a, l, p, true));
++    };
++}
++
+ pub fn bindDecode(a: *MailArgsN, l: abi.Layout, p: abi.Places) Error!void {
+     return bindPlan(a, l, p, .legacy);
+ }
+diff --git a/zig/src/families/deepseek_v41/branches.zig b/zig/src/families/deepseek_v41/branches.zig
+index 234acbe..442dd7f 100644
+--- a/zig/src/families/deepseek_v41/branches.zig
++++ b/zig/src/families/deepseek_v41/branches.zig
+@@ -106,7 +106,9 @@ pub fn install(gpa: std.mem.Allocator, f: *fwd.Forward, rank: u32) !?*Branches {
+     if (dfr) {
+         b.deferred = try sideOf(r.d, .default); // mhc_cuda._side: torch's default priority
+         f.opts.mhc_defer = true;
++        r.a2_mhc = try @import("sys").environment.read(bool, "TF_DSV41_MHC_A2", false);
+         r.untiled_mhc = try @import("sys").environment.read(bool, "TF_DSV41_MHC_UNTILED", false);
++        if (r.a2_mhc and r.untiled_mhc) return error.InvalidEnvironment;
+         f.opts.mhc_defer_hold = try deferAt(get("TF_DSV41_MHC_DEFER_AT"));
+         f.opts.coef_late = (try coefLate());
+         f.opts.mhc_defer_hold_rows = try deferAtRows(get("TF_DSV41_MHC_DEFER_AT_ROWS"));
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 9ddb0ba..e24b59d 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -52,8 +52,8 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_DS_NON_BOS_GUARD") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 112, 55, 35, 56 }, counts);
+-    for ([_][]const u8{ "TF_DSV41_MHC_UNTILED", "TF_DSV41_DRAFT_1AG", "TF_DSV41_GUMBEL_DIRECT", "TF_DSV41_DSPARK_CONC_K", "TF_DSV41_PLD", "TF_DSV41_BATCH_INVARIANT", "TF_DSV41_INDEX_PAGES", "TF_DSV41_ENGRAM_SHM", "TF_DSV41_ENGRAM_COMPACT_WKV" }) |name| {
++    try t.expectEqual([4]usize{ 113, 55, 35, 56 }, counts);
++    for ([_][]const u8{ "TF_DSV41_MHC_A2", "TF_DSV41_MHC_UNTILED", "TF_DSV41_DRAFT_1AG", "TF_DSV41_GUMBEL_DIRECT", "TF_DSV41_DSPARK_CONC_K", "TF_DSV41_PLD", "TF_DSV41_BATCH_INVARIANT", "TF_DSV41_INDEX_PAGES", "TF_DSV41_ENGRAM_SHM", "TF_DSV41_ENGRAM_COMPACT_WKV" }) |name| {
+         try t.expectEqual(e.Kind.flag, e.rule(name).kind);
+         try check(name, "1", true);
+         try check(name, "2", false);
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index c2d01a1..bbe9d2c 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -263,21 +263,25 @@ fn exchangeMhc(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+         .uniform_rows = 1,
+     };
+     if (k.sm == 80 and k.uniform_rows and k.f.mhc_exchange != null) {
+-        if (try Hybrid.decodeBinding(f.comm, send, count * 2)) |bound| {
++        const split = (r.a2_mhc or r.untiled_mhc) and rows >= 4 and a.spin >= 0 and a.g % 16 == 0;
++        const use_a2 = split and r.a2_mhc;
++        if (try Hybrid.decodeBinding(f.comm, send, count * 2, use_a2)) |bound| {
+             var m = bound.args;
+             if (swap) m.swapPairs();
+-            if (r.untiled_mhc and rows >= 4 and a.spin >= 0 and a.g % 16 == 0) {
+-                // gpu_decode_mhc arm 2. sumBf16 would select tiles again for multiple rows.
+-                // One 10 KiB row uses 256 lanes carrying five BF16s per rank each.
++            if (split) {
++                // A2 uses the same one-block launch as mailbox_w4.launch. Each
++                // packed row uses 256 lanes carrying five BF16 values per rank.
+                 m.out = a.g;
+                 var reduction: cuda.Args = .{};
+                 reduction.add(m);
+-                try k.go(bound.untiled, .{ 2 * rows, 1, 1 }, 128, 0, null, &reduction);
++                const exchange_blocks: usize = if (use_a2) 1 else 2 * rows;
++                try k.go(bound.kernel, .{ exchange_blocks, 1, 1 }, if (use_a2) 512 else 128, 0, null, &reduction);
+                 try k.mhcBoundary(a, 0, false);
+                 const bit = @as(u32, 1) << @intCast(rows);
+-                if (!quiet and r.untiled_mhc_logged & bit == 0) {
+-                    r.untiled_mhc_logged |= bit;
+-                    std.log.scoped(.dsv41).info("FITQ decode: tp_mailbox_w4_decode + separate mHC, rows={d}", .{rows});
++                if (!quiet and r.split_mhc_logged & bit == 0) {
++                    r.split_mhc_logged |= bit;
++                    const name = if (use_a2) "tp_mailbox_w4_a2" else "tp_mailbox_w4_decode";
++                    std.log.scoped(.dsv41).info("FITQ decode: {s} + separate mHC, rows={d}", .{ name, rows });
+                 }
+                 return;
+             }
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+index 40e7cdc..15ec75a 100644
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -67,8 +67,9 @@ pub const Runner = struct {
+     /// TF_DSV41_L2PF (l2pf.zig): L2 prefetch launches on a side stream forked at their site; null: skipped
+     l2pf: ?*Side = null,
+     mailbox_prefetch_rows: u32 = 0,
++    a2_mhc: bool = false,
+     untiled_mhc: bool = false,
+-    untiled_mhc_logged: u32 = 0,
++    split_mhc_logged: u32 = 0,
+     /// rows of the window being issued (0: unknown): a window wider than `Side.rows` skips every prefetch site
+     rows: u32 = 0,
+     /// TF_DSV41_BRANCHES (branches.zig): the side stream of calls tagged `side`; null: every call on main
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index f1eab02..9938841 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -11,6 +11,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DS_NON_BOS_GUARD", .scope = .dsv41, .kind = .flag, .empty_default_only = true, .forms = "0 or 1 (default 0; 1214 position-based routing guard)" },
+     .{ .name = "TF_DSV41_PREPARED_ONLY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0; 1 requires verified prepared images without a checkpoint)" },
+     .{ .name = "TF_DSV41_PREPARED_KEY", .scope = .dsv41, .kind = .path, .blank_default = false, .forms = "a 64-digit hexadecimal prepared folder key" },
++    .{ .name = "TF_DSV41_MHC_A2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_DSV41_MHC_UNTILED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_DSV41_MHC_DEFER", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },
+     .{ .name = "TF_DSV41_COEF_LATE", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },
+diff --git a/zig/src/platform/environment_dsv41_valid.zig b/zig/src/platform/environment_dsv41_valid.zig
+index 36340b5..28b9210 100644
+--- a/zig/src/platform/environment_dsv41_valid.zig
++++ b/zig/src/platform/environment_dsv41_valid.zig
+@@ -6,6 +6,8 @@ pub fn cases(comptime Case: type) @TypeOf(Cases(Case).all) {
+ fn Cases(comptime Case: type) type {
+     return struct {
+         const all = [_]Case{
++            .{ .name = "TF_DSV41_MHC_A2", .raw = "0", .n = 0 },
++            .{ .name = "TF_DSV41_MHC_A2", .raw = "1", .n = 1 },
+             .{ .name = "TF_DSV41_MHC_UNTILED", .raw = "0", .n = 0 },
+             .{ .name = "TF_DSV41_MHC_UNTILED", .raw = "1", .n = 1 },
+             .{ .name = "TF_DSV41_REPL_ATTN", .raw = "0", .n = 0 },
