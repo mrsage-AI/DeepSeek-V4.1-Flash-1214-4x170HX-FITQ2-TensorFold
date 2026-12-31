@@ -4,6 +4,22 @@ Run [the FITQ 2.60 bpw checkpoint](https://huggingface.co/Morrowmake/DeepSeek-V4
 
 [Quick start](#quick-start) · [Configuration](#configuration) · [Results](docs/speed/RESULTS.md) · [Hardware limits](docs/speed/ROOFLINE.md) · [Docker](docker/README.md)
 
+## Restore the 25-client concurrency setup
+
+This branch saves the [tested configuration](https://github.com/Morrowmake/DeepSeek-V4.1-Flash-1214-4x170HX-FITQ2-TensorFold/pull/1#issuecomment-8258256051) before any decode kernel changes. [Compose](compose.yaml) pins the serving image and selects `long-sessions` automatically. It keeps 16 active slots, 7,340,032 shared KV tokens and 2,048-row prefill pieces. The optional snapshot tier from the test is enabled here. Its 36 GiB tmpfs uses host RAM on demand, with a budget of 8 GiB per rank.
+
+Use a Linux host with the hardware below, NVIDIA Container Toolkit, Docker Compose and the downloaded checkpoint. Export `MODEL_DIR` with the absolute checkpoint path and `API_KEY` from your secret store. Only one container should own the `fitq-serve` volume. If an older instance is using it, drain requests and stop the old deployment before restoring.
+
+```bash
+docker compose config --quiet
+docker pull "$(docker compose config --images)"
+docker volume create fitq-serve
+docker compose up -d
+docker compose logs -f deepseek
+```
+
+Check the startup banner for `Shared KV  7340032 tokens`. The published port defaults to `127.0.0.1:8000`. Set `BIND_ADDRESS` explicitly for remote access. The service restarts unless stopped. Use `docker compose down` to stop it and retain the prepared volume. The native launcher still uses the default profile unless you select `long-sessions`.
+
 ## Before you start
 
 - Use four 64 GiB CMP 170HX cards with working direct peer access **between every pair**. Check both directions with a CUDA peer-copy correctness test. A topology listing alone cannot establish that the copies preserve data.
