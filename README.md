@@ -4,21 +4,29 @@ Run [the FITQ 2.60 bpw checkpoint](https://huggingface.co/Morrowmake/DeepSeek-V4
 
 [Quick start](#quick-start) · [Configuration](#configuration) · [Results](docs/speed/RESULTS.md) · [Hardware limits](docs/speed/ROOFLINE.md) · [Docker](docker/README.md)
 
-## Restore the 25-client concurrency setup
+## Serve the optimized build
 
-This branch saves the [tested configuration](https://github.com/Morrowmake/DeepSeek-V4.1-Flash-1214-4x170HX-FITQ2-TensorFold/pull/1#issuecomment-8258256051) before any decode kernel changes. [Compose](compose.yaml) pins the serving image and selects `long-sessions` automatically. It keeps 16 active slots, 7,340,032 shared KV tokens and 2,048-row prefill pieces. The optional snapshot tier from the test is enabled here. Its 36 GiB tmpfs uses host RAM on demand, with a budget of 8 GiB per rank.
+This fork keeps the [tested 25-client configuration](https://github.com/Morrowmake/DeepSeek-V4.1-Flash-1214-4x170HX-FITQ2-TensorFold/pull/1#issuecomment-8258256051). Compose starts 16 active slots with 7,340,032 shared KV tokens and 2,048-row prefill pieces. The 36 GiB snapshot tmpfs uses host RAM on demand with a budget of 8 GiB per rank.
 
-Use a Linux host with the hardware below, NVIDIA Container Toolkit, Docker Compose and the downloaded checkpoint. Export `MODEL_DIR` with the absolute checkpoint path and `API_KEY` from your secret store. Only one container should own the `fitq-serve` volume. If an older instance is using it, drain requests and stop the old deployment before restoring.
+For 4–16 rows on the direct four-GPU SM80 path, the new build runs the original packed mailbox reduction and then mHC on the same stream. This matches arm 2 in TensorFold's `gpu_decode_mhc.cu`. The row count includes speculative verification, so one client can also use this path. Smaller windows keep the fused kernel.
+
+Use a Linux host with the hardware below, NVIDIA Container Toolkit, Docker Compose and the downloaded checkpoint. Export `MODEL_DIR` with its absolute path and supply `API_KEY` from a secret store. Build the patched engine first. Drain and stop any previous deployment before starting the new one. Only one instance should own the GPUs and runtime volume.
 
 ```bash
 docker compose config --quiet
-docker pull "$(docker compose config --images)"
-docker volume create fitq-serve
-docker compose up -d
+docker compose build deepseek
+docker volume create fitq-serve-untiled
+docker compose up -d --no-build
 docker compose logs -f deepseek
 ```
 
-Check the startup banner for `Shared KV  7340032 tokens`. The published port defaults to `127.0.0.1:8000`. Set `BIND_ADDRESS` explicitly for remote access. The service restarts unless stopped. Use `docker compose down` to stop it and retain the prepared volume. The native launcher still uses the default profile unless you select `long-sessions`.
+The port defaults to `127.0.0.1:8000`. Configure `BIND_ADDRESS` for remote access. Check the banner for `Shared KV  7340032 tokens`. After a 16-row decode, verify the selected kernels with the following command.
+
+```bash
+docker compose exec deepseek grep -F 'tp_mailbox_w4_decode + separate mHC, rows=16' .runtime/logs/rank-0.log
+```
+
+To compare the original fused path on the same build, drain requests and run `TF_DSV41_MHC_UNTILED=0 docker compose up -d --no-build`. Restore the optimized path with `TF_DSV41_MHC_UNTILED=1 docker compose up -d --no-build`. Each path keeps its own calibration data. The [previous deployment](https://github.com/mrsage-AI/DeepSeek-V4.1-Flash-1214-4x170HX-FITQ2-TensorFold/tree/baseline/long-sessions) uses the upstream image and its own `fitq-serve` volume.
 
 ## Before you start
 
@@ -80,6 +88,7 @@ The default endpoint binds to loopback. Set `API_KEY` before changing `HOST` to 
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | HTTP listener. The ranks use loopback port 29500 for coordination. |
 | `API_KEY` | Empty | Bearer key for chat requests |
 | `FITQ_PROFILE` | `default` | Use [`long-sessions`](#many-long-running-sessions) for clients that take turns returning to long histories. |
+| `TF_DSV41_MHC_UNTILED` | `0` native, `1` Compose | Use the untiled four-GPU mailbox with separate mHC on eligible 4–16 row decode boundaries. Requires this fork's build. |
 | `CONTEXT` | `524288` | Per-request context window (`512K` default; supports up to `1048576` / `1M`) |
 | `DRAFT_DEPTH` | `7` | Solo proposal limit. Supported values are 5, 6 and 7. |
 | `CONCURRENT_DRAFT` | `1` | Adaptive speculative drafting across 1–16 streams from measured host timings (`TF_DSV41_CALIB=zig`) |

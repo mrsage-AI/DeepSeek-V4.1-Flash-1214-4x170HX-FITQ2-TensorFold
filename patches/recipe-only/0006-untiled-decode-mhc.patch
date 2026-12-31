@@ -1,0 +1,167 @@
+From d81650e103b1778bbe647899df21f614a79d8977 Mon Sep 17 00:00:00 2001
+From: mrsage-AI <mrsage-AI@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 23:34:34 +0300
+Subject: [PATCH] Select untiled four-rank decode and separate mHC on Ampere
+
+Use the existing packed mailbox and deferred mHC boundary on the same stream for 4-16 FITQ2 rows. Preserve the logical rank permutation and keep the fused path for smaller windows. Opt in on all ranks with TF_DSV41_MHC_UNTILED=1.
+---
+ docs/environment-names.md                     |  1 +
+ docs/environment.md                           |  1 +
+ zig/src/fabric/tp/hybrid.zig                  | 11 ++++++++---
+ zig/src/families/deepseek_v41/branches.zig    |  1 +
+ .../deepseek_v41/env_validate_test.zig        |  4 ++--
+ .../families/deepseek_v41/forward_glue.zig    | 19 +++++++++++++++++--
+ zig/src/families/deepseek_v41/run.zig         |  2 ++
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ zig/src/platform/environment_dsv41_valid.zig  |  2 ++
+ 9 files changed, 35 insertions(+), 7 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 8d4fd3b..5186ba8 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -526,6 +526,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_MHC_PFDEC` | tool, test | other |
+ | `TF_DSV41_MHC_SITE_ROWS` | tool, test | other |
+ | `TF_DSV41_MHC_TAIL` | tool, test | other |
++| `TF_DSV41_MHC_UNTILED` | tool, test | other |
+ | `TF_DSV41_MOE_BF16` | tool, test | other |
+ | `TF_DSV41_NAX_TURBO` | release, tool, test | other |
+ | `TF_DSV41_NEEDS_POOL` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index b664e8d..308a861 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -801,6 +801,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ATTN_SPLIT` | a whole count 0..18446744073709551615 (default 0) |
+ | `TF_DSV41_ATTN_ROPE` | 0 or 1 |
+ | `TF_DSV41_MHC_TAIL` | 0 or 1 |
++| `TF_DSV41_MHC_UNTILED` | 0 or 1 (default 0). Enable on all ranks for untiled TP4 FITQ2 sm_80 reductions followed by separate mHC on 4–16 rows. |
+ | `TF_DSV41_MOE_BF16` | 0 or 1 |
+ | `TF_DSV41_PRUNE_KIT` | 0 or 1 |
+ | `TF_DSV41_RG_PRUNE` | 0 or 1 |
+diff --git a/zig/src/fabric/tp/hybrid.zig b/zig/src/fabric/tp/hybrid.zig
+index d032afa..589086e 100644
+--- a/zig/src/fabric/tp/hybrid.zig
++++ b/zig/src/fabric/tp/hybrid.zig
+@@ -116,8 +116,13 @@ pub const Hybrid = struct {
+         return @import("mailbox_sequence.zig").Sequence.init(self_(comm.ptr).small.mailbox);
+     }
+ 
+-    /// Only the hybrid device mailbox may hand a decode epoch to a fused kernel.
+-    pub fn decodeArgs(comm: collective.Collective, src: DevicePtr, n: usize) Error!?@import("mailbox_abi.zig").MailArgsN {
++    pub const DecodeBinding = struct {
++        args: @import("mailbox_abi.zig").MailArgsN,
++        untiled: @import("cuda").Function,
++    };
++
++    /// Bind one device mailbox epoch. The caller chooses exactly one reduction kernel.
++    pub fn decodeBinding(comm: collective.Collective, src: DevicePtr, n: usize) Error!?DecodeBinding {
+         const abi = @import("mailbox_abi.zig");
+         const w4 = @import("mailbox_w4.zig");
+         if (comm.vtable != &mailbox_vtable) return null;
+@@ -135,7 +140,7 @@ pub const Hybrid = struct {
+         a.timeout_ns = m.timeout_ns;
+         a.mode = @backingInt(abi.Mode.sum_bf16);
+         try w4.bindDecode(&a, m.lay, m.places);
+-        return a;
++        return .{ .args = a, .untiled = m.w4.?.decode.? };
+     }
+ 
+     fn self_(ptr: *anyopaque) *Hybrid {
+diff --git a/zig/src/families/deepseek_v41/branches.zig b/zig/src/families/deepseek_v41/branches.zig
+index 1b0e07e..234acbe 100644
+--- a/zig/src/families/deepseek_v41/branches.zig
++++ b/zig/src/families/deepseek_v41/branches.zig
+@@ -106,6 +106,7 @@ pub fn install(gpa: std.mem.Allocator, f: *fwd.Forward, rank: u32) !?*Branches {
+     if (dfr) {
+         b.deferred = try sideOf(r.d, .default); // mhc_cuda._side: torch's default priority
+         f.opts.mhc_defer = true;
++        r.untiled_mhc = try @import("sys").environment.read(bool, "TF_DSV41_MHC_UNTILED", false);
+         f.opts.mhc_defer_hold = try deferAt(get("TF_DSV41_MHC_DEFER_AT"));
+         f.opts.coef_late = (try coefLate());
+         f.opts.mhc_defer_hold_rows = try deferAtRows(get("TF_DSV41_MHC_DEFER_AT_ROWS"));
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index e106d2c..9ddb0ba 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -52,8 +52,8 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_DS_NON_BOS_GUARD") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 111, 55, 35, 56 }, counts);
+-    for ([_][]const u8{ "TF_DSV41_DRAFT_1AG", "TF_DSV41_GUMBEL_DIRECT", "TF_DSV41_DSPARK_CONC_K", "TF_DSV41_PLD", "TF_DSV41_BATCH_INVARIANT", "TF_DSV41_INDEX_PAGES", "TF_DSV41_ENGRAM_SHM", "TF_DSV41_ENGRAM_COMPACT_WKV" }) |name| {
++    try t.expectEqual([4]usize{ 112, 55, 35, 56 }, counts);
++    for ([_][]const u8{ "TF_DSV41_MHC_UNTILED", "TF_DSV41_DRAFT_1AG", "TF_DSV41_GUMBEL_DIRECT", "TF_DSV41_DSPARK_CONC_K", "TF_DSV41_PLD", "TF_DSV41_BATCH_INVARIANT", "TF_DSV41_INDEX_PAGES", "TF_DSV41_ENGRAM_SHM", "TF_DSV41_ENGRAM_COMPACT_WKV" }) |name| {
+         try t.expectEqual(e.Kind.flag, e.rule(name).kind);
+         try check(name, "1", true);
+         try check(name, "2", false);
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index 6374ecb..c2d01a1 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -263,9 +263,24 @@ fn exchangeMhc(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+         .uniform_rows = 1,
+     };
+     if (k.sm == 80 and k.uniform_rows and k.f.mhc_exchange != null) {
+-        if (try Hybrid.decodeArgs(f.comm, send, count * 2)) |bound| {
+-            var m = bound;
++        if (try Hybrid.decodeBinding(f.comm, send, count * 2)) |bound| {
++            var m = bound.args;
+             if (swap) m.swapPairs();
++            if (r.untiled_mhc and rows >= 4 and a.spin >= 0 and a.g % 16 == 0) {
++                // gpu_decode_mhc arm 2. sumBf16 would select tiles again for multiple rows.
++                // One 10 KiB row uses 256 lanes carrying five BF16s per rank each.
++                m.out = a.g;
++                var reduction: cuda.Args = .{};
++                reduction.add(m);
++                try k.go(bound.untiled, .{ 2 * rows, 1, 1 }, 128, 0, null, &reduction);
++                try k.mhcBoundary(a, 0, false);
++                const bit = @as(u32, 1) << @intCast(rows);
++                if (!quiet and r.untiled_mhc_logged & bit == 0) {
++                    r.untiled_mhc_logged |= bit;
++                    std.log.scoped(.dsv41).info("FITQ decode: tp_mailbox_w4_decode + separate mHC, rows={d}", .{rows});
++                }
++                return;
++            }
+             const use_pf = rows <= r.mailbox_prefetch_rows;
+             const w = x[27].arg.t;
+             const bytes = if (use_pf) @min(@import("buffers.zig").extent(w), f.opts.l2pf_budget) else 0;
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+index 9589fb5..40e7cdc 100644
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -67,6 +67,8 @@ pub const Runner = struct {
+     /// TF_DSV41_L2PF (l2pf.zig): L2 prefetch launches on a side stream forked at their site; null: skipped
+     l2pf: ?*Side = null,
+     mailbox_prefetch_rows: u32 = 0,
++    untiled_mhc: bool = false,
++    untiled_mhc_logged: u32 = 0,
+     /// rows of the window being issued (0: unknown): a window wider than `Side.rows` skips every prefetch site
+     rows: u32 = 0,
+     /// TF_DSV41_BRANCHES (branches.zig): the side stream of calls tagged `side`; null: every call on main
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 27e475d..f1eab02 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -11,6 +11,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DS_NON_BOS_GUARD", .scope = .dsv41, .kind = .flag, .empty_default_only = true, .forms = "0 or 1 (default 0; 1214 position-based routing guard)" },
+     .{ .name = "TF_DSV41_PREPARED_ONLY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0; 1 requires verified prepared images without a checkpoint)" },
+     .{ .name = "TF_DSV41_PREPARED_KEY", .scope = .dsv41, .kind = .path, .blank_default = false, .forms = "a 64-digit hexadecimal prepared folder key" },
++    .{ .name = "TF_DSV41_MHC_UNTILED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_DSV41_MHC_DEFER", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },
+     .{ .name = "TF_DSV41_COEF_LATE", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },
+     .{ .name = "TF_DSV41_LOOKUP", .scope = .dsv41, .kind = .toggle, .trim = " \t", .forms = "0, 1, true, false, on, off, yes or no (any case); blank turns lookup drafts off" },
+diff --git a/zig/src/platform/environment_dsv41_valid.zig b/zig/src/platform/environment_dsv41_valid.zig
+index 17e6ed1..36340b5 100644
+--- a/zig/src/platform/environment_dsv41_valid.zig
++++ b/zig/src/platform/environment_dsv41_valid.zig
+@@ -6,6 +6,8 @@ pub fn cases(comptime Case: type) @TypeOf(Cases(Case).all) {
+ fn Cases(comptime Case: type) type {
+     return struct {
+         const all = [_]Case{
++            .{ .name = "TF_DSV41_MHC_UNTILED", .raw = "0", .n = 0 },
++            .{ .name = "TF_DSV41_MHC_UNTILED", .raw = "1", .n = 1 },
+             .{ .name = "TF_DSV41_REPL_ATTN", .raw = "0", .n = 0 },
+             .{ .name = "TF_DSV41_REPL_ATTN", .raw = "1", .n = 1 },
+             .{ .name = "TF_DSV41_INDEX_PAGES", .raw = "0", .n = 0 },

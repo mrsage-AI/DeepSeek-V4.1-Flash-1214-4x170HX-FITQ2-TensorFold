@@ -4,7 +4,11 @@ Use a Linux x86-64 host with NVIDIA Container Toolkit, working peer access acros
 
 Set `MODEL_DIR` and `API_KEY` in the calling shell. The container listens on all its interfaces and requires a key. Publish only to loopback for local use.
 
-### Pull the prebuilt image (fastest)
+### Build this fork for untiled decode
+
+Follow the [Compose instructions](../README.md#serve-the-optimized-build) to enable the 16-slot profile and untiled exchange. With a manual source build, pass `-e TF_DSV41_MHC_UNTILED=1` to `docker run`. All ranks in the container share the selection. The upstream prebuilt image below lacks this patch.
+
+### Pull the upstream prebuilt image
 
 ```bash
 docker run --rm --init --name fitq-dsv41 \

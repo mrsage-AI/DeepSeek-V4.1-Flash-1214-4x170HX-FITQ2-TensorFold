@@ -8,3 +8,4 @@ a4ccef305370c36c17eab53ee1e50fb56cd64e63d6834faf799bd8b989639c4d  patches/recipe
 8b24ea7a0fc3b4fb231dc77cd58bbff09bb54facb888bfc7441b49536a8e29fb  patches/recipe-only/0003-bound-warm-turns.patch
 63be0993d0b958c07144f35877d702ce078a84c2b30579067d9934fb7186bef0  patches/recipe-only/0004-adaptive-concurrent-drafting.patch
 c61a6ff7969435a1c55efaa05027965572b5eb05cbf6e80005899064e2db7a8f  patches/recipe-only/0005-int8-shortlist-drafting.patch
+4884d9bab8d785f94bf638b93f1227d6a3b9198ea24ce2333c3ad9dcf1e5b532  patches/recipe-only/0006-untiled-decode-mhc.patch

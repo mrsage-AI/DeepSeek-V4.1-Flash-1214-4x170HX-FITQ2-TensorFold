@@ -8,6 +8,7 @@ if [[ -f scripts/local.sh ]]; then source scripts/local.sh; fi
 : "${MODEL_DIR:=$HOME/models/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw}"
 : "${HOST:=127.0.0.1}" "${PORT:=8000}" "${API_KEY:=}"
 : "${FITQ_PROFILE:=default}"
+: "${TF_DSV41_MHC_UNTILED:=0}"
 : "${CONCURRENT_DRAFT:=1}" "${WKV_COMPACT:=1}" "${EDIT_LEARNER:=1}" "${DRAFT_DEPTH:=7}"
 : "${DRAFT_1AG:=1}" "${ROWS_CAP:=16}"
 : "${CONTEXT:=524288}"
@@ -39,6 +40,10 @@ validate_config() {
   [[ $HOST == 127.0.0.1 || $HOST == localhost || -n $API_KEY ]] || die 'Set API_KEY before binding a public interface.'
   [[ $API_KEY != *[[:space:]]* ]] || die 'API_KEY must not contain whitespace.'
   [[ $FITQ_PROFILE == default || $FITQ_PROFILE == long-sessions ]] || die 'FITQ_PROFILE must be default or long-sessions.'
+  [[ $TF_DSV41_MHC_UNTILED =~ ^[01]$ ]] || die 'TF_DSV41_MHC_UNTILED must be 0 or 1.'
+  if [[ $TF_DSV41_MHC_UNTILED == 1 && ! -s patches/recipe-only/0006-untiled-decode-mhc.patch ]]; then
+    die 'Build the serving image from this checkout before enabling untiled decode.'
+  fi
   [[ $DRAFT_DEPTH =~ ^[567]$ ]] || die 'DRAFT_DEPTH must be 5, 6 or 7.'
   [[ $ROWS_CAP =~ ^[1-9][0-9]*$ ]] && ((ROWS_CAP >= 16 && ROWS_CAP <= 64)) || die 'ROWS_CAP must be 16..64.'
   [[ $CONTEXT =~ ^[1-9][0-9]*$ ]] && ((CONTEXT >= 4096 && CONTEXT <= 1048576)) || die 'CONTEXT must be 4096..1048576.'
@@ -55,6 +60,12 @@ export TF_EXPERIMENTAL=deepseek TF_LOAD_DIRECT=1 TF_LOAD_PREFETCH=4
 export TF_TP_WORLD=$TP TF_TP_MASTER=127.0.0.1 TF_TP_LISTEN=127.0.0.1 TF_TP_PORT=29500
 export TF_TP_INBOX=device TF_COMM_BACKEND=mailbox TF_TP_MAILBOX_MAX_KB=40960 TF_TP_MAILBOX_BF16Z=1
 export TF_DSV41_ASSETS=$STATE/assets TF_DSV41_CALIB_DIR=$STATE/calib
+# The engine's calibration cache key omits the exchange implementation.
+if [[ $TF_DSV41_MHC_UNTILED == 1 ]]; then
+  export TF_DSV41_MHC_UNTILED
+  export TF_DSV41_CALIB_DIR=$STATE/calib/untiled-mhc
+  mkdir -p "$TF_DSV41_CALIB_DIR"
+fi
 export TF_DSV41_SLOTS=16 TF_DSV41_POOL_TOKENS=3145728 TF_DSV41_ROWS_CAP=$ROWS_CAP TF_DSV41_KV_SPLIT=0
 export TF_DSV41_PREFILL=replay TF_DSV41_OWN_PREFILL=1 TF_DSV41_PROMPT_TAIL=verify
 export TF_DSV41_PF_4K=1 TF_DSV41_PF_4K_MEMORY_OK=1 TF_DSV41_PF_TBO=1 TF_DSV41_BRANCHES=1

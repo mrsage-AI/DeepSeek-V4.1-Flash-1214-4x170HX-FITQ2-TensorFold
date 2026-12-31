@@ -4,6 +4,7 @@
 : "${PORT:=8000}"
 : "${API_KEY:=}"
 : "${FITQ_PROFILE:=default}" # Use long-sessions for many independent multi-turn clients.
+: "${TF_DSV41_MHC_UNTILED:=0}" # Set to 1 with this fork's engine for 4–16 row SM80 decode.
 : "${CONTEXT:=524288}"      # Default 512K per-request context (up to 1048576).
 : "${CONCURRENT_DRAFT:=1}"
 : "${DRAFT_1AG:=1}"

@@ -1,7 +1,10 @@
 name: fitq-long-sessions
 services:
   deepseek:
-    image: ghcr.io/morrowmake/dsv41-fitq2-4x170hx@sha256:cfb64ea8db8a0a082ac9cec16efd580a667863b867f85c0bf54fabd68f03e0a6
+    image: fitq-dsv41:sm80-5d2eaadd9a98
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
     pull_policy: never
     container_name: fitq-dsv41
     restart: unless-stopped
@@ -22,6 +25,7 @@ services:
     environment:
       API_KEY: ${API_KEY:?Export API_KEY before starting the server}
       FITQ_PROFILE: long-sessions
+      TF_DSV41_MHC_UNTILED: "${TF_DSV41_MHC_UNTILED:-1}"
       TF_DSV41_SESSION_DISK: /run/fitq-kv
       TF_DSV41_SESSION_DISK_GIB: "8"
       TF_DSV41_SESSION_DISK_MIN: "4096"
@@ -38,4 +42,4 @@ services:
 volumes:
   model-state:
     external: true
-    name: fitq-serve
+    name: fitq-serve-untiled
